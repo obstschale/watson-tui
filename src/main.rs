@@ -403,6 +403,19 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
 
+    // Weekly total including running timer
+    let running_hours = timer
+        .as_ref()
+        .map(|t| (Local::now() - t.start).num_seconds() as f64 / 3600.0)
+        .unwrap_or(0.0);
+    let week_total = app.this_week_hours() + running_hours;
+    let week_h = week_total as u32;
+    let week_m = ((week_total - week_h as f64) * 60.0).round() as u32;
+    let week_span = Span::styled(
+        format!("  Week: {:02}:{:02} ", week_h, week_m),
+        Style::default().fg(Color::Yellow).bold(),
+    );
+
     if let Some(ref t) = timer {
         let elapsed = Local::now() - t.start;
         let h = elapsed.num_hours();
@@ -422,6 +435,8 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
                 format!("  {:02}:{:02}:{:02}", h, m, s),
                 Style::default().fg(Color::Green).bold(),
             ),
+            Span::styled("  │", Style::default().fg(Color::DarkGray)),
+            week_span,
         ]);
         let timer_widget = Paragraph::new(timer_line).block(title_block);
         frame.render_widget(timer_widget, outer[0]);
@@ -430,6 +445,8 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
             Span::raw(" "),
             Span::styled("○ ", Style::default().fg(Color::DarkGray)),
             Span::styled("No timer running", Style::default().fg(Color::DarkGray)),
+            Span::styled("  │", Style::default().fg(Color::DarkGray)),
+            week_span,
         ]);
         let idle_widget = Paragraph::new(idle_line).block(title_block);
         frame.render_widget(idle_widget, outer[0]);
