@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -68,14 +68,49 @@ fn load_frames() -> Vec<Frame> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TimeFrame {
+    Day,
+    Week,
+    Month,
+}
+
+impl TimeFrame {
+    fn label(&self) -> &str {
+        match self {
+            TimeFrame::Day => "Day",
+            TimeFrame::Week => "Week",
+            TimeFrame::Month => "Month",
+        }
+    }
+
+    fn date_range(&self) -> (NaiveDate, NaiveDate) {
+        let today = Local::now().date_naive();
+        match self {
+            TimeFrame::Day => (today, today),
+            TimeFrame::Week => {
+                let days_since_monday = today.weekday().num_days_from_monday();
+                let start = today - chrono::Duration::days(days_since_monday as i64);
+                (start, today)
+            }
+            TimeFrame::Month => {
+                let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+                (start, today)
+            }
+        }
+    }
+}
+
 struct App {
     frames: Vec<Frame>,
+    timeframe: TimeFrame,
 }
 
 impl App {
     fn new() -> Self {
         Self {
             frames: load_frames(),
+            timeframe: TimeFrame::Week,
         }
     }
 
@@ -83,13 +118,28 @@ impl App {
         self.frames = load_frames();
     }
 
-    fn total_hours(&self) -> f64 {
-        self.frames.iter().map(|f| f.duration_hours()).sum()
+    fn filtered_frames(&self) -> Vec<&Frame> {
+        let (start, end) = self.timeframe.date_range();
+        self.frames
+            .iter()
+            .filter(|f| {
+                let d = f.start.date_naive();
+                d >= start && d <= end
+            })
+            .collect()
+    }
+
+    fn filtered_hours(&self) -> f64 {
+        self.filtered_frames().iter().map(|f| f.duration_hours()).sum()
+    }
+
+    fn filtered_frame_count(&self) -> usize {
+        self.filtered_frames().len()
     }
 
     fn hours_by_project(&self) -> Vec<(String, f64)> {
         let mut map: HashMap<String, f64> = HashMap::new();
-        for f in &self.frames {
+        for f in self.filtered_frames() {
             *map.entry(f.project.clone()).or_default() += f.duration_hours();
         }
         let mut sorted: Vec<_> = map.into_iter().collect();
@@ -97,21 +147,39 @@ impl App {
         sorted
     }
 
-    fn hours_last_7_days(&self) -> Vec<(String, f64)> {
-        let now = Local::now();
-        let mut days = Vec::new();
-        for i in (0..7).rev() {
-            let day = now - chrono::Duration::days(i);
+    fn chart_data(&self) -> Vec<(String, f64)> {
+        let (start, end) = self.timeframe.date_range();
+
+        if self.timeframe == TimeFrame::Day {
+            let today = start;
+            let mut result = Vec::new();
+            for hour in 0..24 {
+                let label = format!("{:02}h", hour);
+                let hours: f64 = self
+                    .frames
+                    .iter()
+                    .filter(|f| f.start.date_naive() == today && f.start.hour() == hour)
+                    .map(|f| f.duration_hours())
+                    .sum();
+                result.push((label, hours));
+            }
+            return result;
+        }
+
+        let mut result = Vec::new();
+        let mut day = start;
+        while day <= end {
             let label = day.format("%a %d.%m").to_string();
             let hours: f64 = self
                 .frames
                 .iter()
-                .filter(|f| f.start.date_naive() == day.date_naive())
+                .filter(|f| f.start.date_naive() == day)
                 .map(|f| f.duration_hours())
                 .sum();
-            days.push((label, hours));
+            result.push((label, hours));
+            day += chrono::Duration::days(1);
         }
-        days
+        result
     }
 
     fn this_week_hours(&self) -> f64 {
@@ -172,10 +240,20 @@ fn main() -> io::Result<()> {
 
         if event::poll(Duration::from_millis(250))? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                {
-                    break;
+                if key.kind == KeyEventKind::Press {
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Char('d') | KeyCode::Char('1') => {
+                            app.timeframe = TimeFrame::Day;
+                        }
+                        KeyCode::Char('w') | KeyCode::Char('2') => {
+                            app.timeframe = TimeFrame::Week;
+                        }
+                        KeyCode::Char('m') | KeyCode::Char('3') => {
+                            app.timeframe = TimeFrame::Month;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -191,7 +269,12 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
         .split(area);
 
     // Title bar
@@ -202,11 +285,14 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
         .border_style(Style::default().fg(Color::Cyan));
     frame.render_widget(title, outer[0]);
 
+    // Timeframe selector
+    render_timeframe_selector(frame, outer[1], app);
+
     // Main content: left (stats + bar chart) | right (project list)
     let main_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(outer[1]);
+        .split(outer[2]);
 
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -216,48 +302,95 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
     // Stats box
     render_stats(frame, left_layout[0], app);
 
-    // Bar chart: last 7 days
+    // Bar chart
     render_daily_chart(frame, left_layout[1], app);
 
     // Project list
     render_project_list(frame, main_layout[1], app);
 
     // Footer
-    let footer = Paragraph::new(" Press 'q' or Esc to quit")
+    let footer = Paragraph::new(" [d] Day  [w] Week  [m] Month  [q] Quit")
         .style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(footer, outer[2]);
+    frame.render_widget(footer, outer[3]);
+}
+
+fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    let options = [TimeFrame::Day, TimeFrame::Week, TimeFrame::Month];
+    let spans: Vec<Span> = options
+        .iter()
+        .flat_map(|tf| {
+            let (style, key) = if *tf == app.timeframe {
+                (
+                    Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
+                    Style::default().fg(Color::Black).bg(Color::Cyan),
+                )
+            } else {
+                (
+                    Style::default().fg(Color::Gray),
+                    Style::default().fg(Color::DarkGray),
+                )
+            };
+            let k = match tf {
+                TimeFrame::Day => "d",
+                TimeFrame::Week => "w",
+                TimeFrame::Month => "m",
+            };
+            vec![
+                Span::styled(format!(" [{}] ", k), key),
+                Span::styled(format!("{} ", tf.label()), style),
+                Span::raw(" "),
+            ]
+        })
+        .collect();
+
+    let (start, end) = app.timeframe.date_range();
+    let range_label = if start == end {
+        start.format("%d.%m.%Y").to_string()
+    } else {
+        format!("{} – {}", start.format("%d.%m.%Y"), end.format("%d.%m.%Y"))
+    };
+
+    let mut all_spans = vec![Span::raw(" ")];
+    all_spans.extend(spans);
+    all_spans.push(Span::styled(
+        format!("  │  {}", range_label),
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    let selector = Paragraph::new(Line::from(all_spans));
+    frame.render_widget(selector, area);
 }
 
 fn render_stats(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let block = Block::default()
-        .title(" Übersicht ")
+        .title(" Overview ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow));
 
     let text = vec![
         Line::from(vec![
-            Span::styled("Frames gesamt:  ", Style::default().fg(Color::Gray)),
+            Span::styled("Period:         ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!("{} – {} Frames, {:.1}h", app.timeframe.label(), app.filtered_frame_count(), app.filtered_hours()),
+                Style::default().fg(Color::White).bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Total frames:   ", Style::default().fg(Color::Gray)),
             Span::styled(
                 format!("{}", app.frames.len()),
                 Style::default().fg(Color::White).bold(),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Stunden gesamt: ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format!("{:.1}h", app.total_hours()),
-                Style::default().fg(Color::White).bold(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Diese Woche:    ", Style::default().fg(Color::Gray)),
+            Span::styled("This week:      ", Style::default().fg(Color::Gray)),
             Span::styled(
                 format!("{:.1}h", app.this_week_hours()),
                 Style::default().fg(Color::Green).bold(),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Dieser Monat:   ", Style::default().fg(Color::Gray)),
+            Span::styled("This month:     ", Style::default().fg(Color::Gray)),
             Span::styled(
                 format!("{:.1}h", app.this_month_hours()),
                 Style::default().fg(Color::Cyan).bold(),
@@ -270,9 +403,15 @@ fn render_stats(frame: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
-    let days = app.hours_last_7_days();
+    let data = app.chart_data();
 
-    let bar_data: Vec<Bar> = days
+    let chart_title = match app.timeframe {
+        TimeFrame::Day => " Today ",
+        TimeFrame::Week => " This Week ",
+        TimeFrame::Month => " This Month ",
+    };
+
+    let bar_data: Vec<Bar> = data
         .iter()
         .map(|(label, hours)| {
             Bar::default()
@@ -283,15 +422,21 @@ fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         })
         .collect();
 
+    let bar_width = match app.timeframe {
+        TimeFrame::Day => 5,
+        TimeFrame::Week => 9,
+        TimeFrame::Month => 5,
+    };
+
     let bar_chart = BarChart::default()
         .block(
             Block::default()
-                .title(" Letzte 7 Tage ")
+                .title(chart_title)
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Magenta)),
         )
         .data(BarGroup::default().bars(&bar_data))
-        .bar_width(9)
+        .bar_width(bar_width)
         .bar_gap(1)
         .value_style(Style::default().fg(Color::White).bold())
         .label_style(Style::default().fg(Color::Gray));
@@ -314,13 +459,13 @@ fn render_project_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
 
     let table = Table::new(rows, [Constraint::Min(20), Constraint::Length(10)])
         .header(
-            Row::new(vec!["Projekt", "Stunden"])
+            Row::new(vec!["Project", "Hours"])
                 .style(Style::default().fg(Color::Yellow).bold())
                 .bottom_margin(1),
         )
         .block(
             Block::default()
-                .title(" Projekte ")
+                .title(" Projects ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Green)),
         );
