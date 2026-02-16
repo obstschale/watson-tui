@@ -263,18 +263,25 @@ impl App {
 
     fn chart_data(&self) -> Vec<(String, f64)> {
         let (start, end) = self.timeframe.date_range();
+        let now = Local::now();
+        let current_timer = load_current_timer();
 
         if self.timeframe == TimeFrame::Day {
             let today = start;
             let mut result = Vec::new();
-            for hour in 0..24 {
+            for hour in 6..21 {
                 let label = format!("{:02}h", hour);
-                let hours: f64 = self
+                let mut hours: f64 = self
                     .frames
                     .iter()
                     .filter(|f| f.start.date_naive() == today && f.start.hour() == hour)
                     .map(|f| f.duration_hours())
                     .sum();
+                if let Some(ref t) = current_timer {
+                    if t.start.date_naive() == today && t.start.hour() == hour {
+                        hours += (now - t.start).num_seconds() as f64 / 3600.0;
+                    }
+                }
                 result.push((label, hours));
             }
             return result;
@@ -284,12 +291,17 @@ impl App {
         let mut day = start;
         while day <= end {
             let label = day.format("%a %d.%m").to_string();
-            let hours: f64 = self
+            let mut hours: f64 = self
                 .frames
                 .iter()
                 .filter(|f| f.start.date_naive() == day)
                 .map(|f| f.duration_hours())
                 .sum();
+            if let Some(ref t) = current_timer {
+                if t.start.date_naive() == day {
+                    hours += (now - t.start).num_seconds() as f64 / 3600.0;
+                }
+            }
             result.push((label, hours));
             day += chrono::Duration::days(1);
         }
