@@ -1,0 +1,21 @@
+# Watson TUI – Quick Start Presets
+#
+# Define project presets for quick timer starts.
+# Each [[preset]] entry needs a "project" and optionally "tags".
+# Use ↑/↓ or j/k to navigate, Enter to start the timer.
+
+[[preset]]
+project = "CS"
+tags = []
+
+[[preset]]
+project = "CS"
+tags = ["meeting"]
+
+[[preset]]
+project = "DEV"
+tags = ["coding"]
+
+[[preset]]
+project = "Support"
+tags = []

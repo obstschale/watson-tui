@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,14 +31,44 @@ impl Frame {
     }
 }
 
-fn watson_frames_path() -> PathBuf {
+fn watson_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         dirs::home_dir()
             .unwrap()
-            .join("Library/Application Support/watson/frames")
+            .join("Library/Application Support/watson")
     } else {
-        dirs::config_dir().unwrap().join("watson/frames")
+        dirs::config_dir().unwrap().join("watson")
     }
+}
+
+fn watson_frames_path() -> PathBuf {
+    watson_dir().join("frames")
+}
+
+#[derive(Debug, Clone)]
+struct CurrentTimer {
+    project: String,
+    start: DateTime<Local>,
+    tags: Vec<String>,
+}
+
+fn load_current_timer() -> Option<CurrentTimer> {
+    let path = watson_dir().join("state");
+    let data = fs::read_to_string(&path).ok()?;
+    let state: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let project = state.get("project")?.as_str()?.to_string();
+    let start_ts = state.get("start")?.as_i64()?;
+    let tags = state
+        .get("tags")?
+        .as_array()?
+        .iter()
+        .filter_map(|t| t.as_str().map(String::from))
+        .collect();
+    Some(CurrentTimer {
+        project,
+        start: Local.timestamp_opt(start_ts, 0).single()?,
+        tags,
+    })
 }
 
 fn load_frames() -> Vec<Frame> {
@@ -66,6 +97,63 @@ fn load_frames() -> Vec<Frame> {
             })
         })
         .collect()
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct Preset {
+    project: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+impl Preset {
+    fn display(&self) -> String {
+        if self.tags.is_empty() {
+            self.project.clone()
+        } else {
+            format!("{} +{}", self.project, self.tags.join(" +"))
+        }
+    }
+
+    fn start(&self) {
+        let mut cmd = Command::new("watson");
+        cmd.arg("start").arg(&self.project);
+        for tag in &self.tags {
+            cmd.arg(format!("+{}", tag));
+        }
+        let _ = cmd.output();
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PresetsConfig {
+    #[serde(default)]
+    preset: Vec<Preset>,
+}
+
+fn load_presets() -> Vec<Preset> {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("presets.toml")))
+        .unwrap_or_else(|| PathBuf::from("presets.toml"));
+
+    // Try next to executable first, then current directory
+    let candidates = [
+        path.clone(),
+        PathBuf::from("presets.toml"),
+        dirs::home_dir()
+            .map(|h| h.join(".config/watson-tui/presets.toml"))
+            .unwrap_or_default(),
+    ];
+
+    for candidate in &candidates {
+        if let Ok(data) = fs::read_to_string(candidate) {
+            if let Ok(config) = toml::from_str::<PresetsConfig>(&data) {
+                return config.preset;
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,6 +192,8 @@ impl TimeFrame {
 struct App {
     frames: Vec<Frame>,
     timeframe: TimeFrame,
+    presets: Vec<Preset>,
+    preset_selected: usize,
 }
 
 impl App {
@@ -111,11 +201,35 @@ impl App {
         Self {
             frames: load_frames(),
             timeframe: TimeFrame::Week,
+            presets: load_presets(),
+            preset_selected: 0,
         }
     }
 
     fn reload(&mut self) {
         self.frames = load_frames();
+    }
+
+    fn preset_up(&mut self) {
+        if !self.presets.is_empty() && self.preset_selected > 0 {
+            self.preset_selected -= 1;
+        }
+    }
+
+    fn preset_down(&mut self) {
+        if !self.presets.is_empty() && self.preset_selected < self.presets.len() - 1 {
+            self.preset_selected += 1;
+        }
+    }
+
+    fn start_selected_preset(&self) {
+        if let Some(preset) = self.presets.get(self.preset_selected) {
+            preset.start();
+        }
+    }
+
+    fn stop_timer(&self) {
+        let _ = Command::new("watson").arg("stop").output();
     }
 
     fn filtered_frames(&self) -> Vec<&Frame> {
@@ -252,6 +366,10 @@ fn main() -> io::Result<()> {
                         KeyCode::Char('m') | KeyCode::Char('3') => {
                             app.timeframe = TimeFrame::Month;
                         }
+                        KeyCode::Up | KeyCode::Char('k') => app.preset_up(),
+                        KeyCode::Down | KeyCode::Char('j') => app.preset_down(),
+                        KeyCode::Enter => app.start_selected_preset(),
+                        KeyCode::Char('s') => app.stop_timer(),
                         _ => {}
                     }
                 }
@@ -277,13 +395,45 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
         ])
         .split(area);
 
-    // Title bar
-    let title = Block::default()
+    // Title bar with current timer
+    let timer = load_current_timer();
+    let title_block = Block::default()
         .title(" 🕐 Watson TUI ")
         .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
-    frame.render_widget(title, outer[0]);
+
+    if let Some(ref t) = timer {
+        let elapsed = Local::now() - t.start;
+        let h = elapsed.num_hours();
+        let m = elapsed.num_minutes() % 60;
+        let s = elapsed.num_seconds() % 60;
+        let tags_str = if t.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", t.tags.join(", "))
+        };
+        let timer_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("● ", Style::default().fg(Color::Green)),
+            Span::styled(&t.project, Style::default().fg(Color::White).bold()),
+            Span::styled(tags_str, Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("  {:02}:{:02}:{:02}", h, m, s),
+                Style::default().fg(Color::Green).bold(),
+            ),
+        ]);
+        let timer_widget = Paragraph::new(timer_line).block(title_block);
+        frame.render_widget(timer_widget, outer[0]);
+    } else {
+        let idle_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("○ ", Style::default().fg(Color::DarkGray)),
+            Span::styled("No timer running", Style::default().fg(Color::DarkGray)),
+        ]);
+        let idle_widget = Paragraph::new(idle_line).block(title_block);
+        frame.render_widget(idle_widget, outer[0]);
+    }
 
     // Timeframe selector
     render_timeframe_selector(frame, outer[1], app);
@@ -305,11 +455,17 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
     // Bar chart
     render_daily_chart(frame, left_layout[1], app);
 
-    // Project list
-    render_project_list(frame, main_layout[1], app);
+    // Right panel: projects + presets
+    let right_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(main_layout[1]);
+
+    render_project_list(frame, right_layout[0], app);
+    render_presets(frame, right_layout[1], app);
 
     // Footer
-    let footer = Paragraph::new(" [d] Day  [w] Week  [m] Month  [q] Quit")
+    let footer = Paragraph::new(" [d] Day  [w] Week  [m] Month  [↑/↓] Select  [Enter] Start  [s] Stop  [q] Quit")
         .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, outer[3]);
 }
@@ -469,6 +625,32 @@ fn render_project_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Green)),
         );
+
+    frame.render_widget(table, area);
+}
+
+fn render_presets(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    let rows: Vec<Row> = app
+        .presets
+        .iter()
+        .enumerate()
+        .map(|(i, preset)| {
+            let style = if i == app.preset_selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let marker = if i == app.preset_selected { "▶ " } else { "  " };
+            Row::new(vec![Cell::from(format!("{}{}", marker, preset.display()))]).style(style)
+        })
+        .collect();
+
+    let table = Table::new(rows, [Constraint::Min(1)]).block(
+        Block::default()
+            .title(" Quick Start ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
 
     frame.render_widget(table, area);
 }
