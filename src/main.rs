@@ -567,6 +567,34 @@ fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         TimeFrame::Month => " This Month ",
     };
 
+    // Outer block for the whole chart area
+    let outer_block = Block::default()
+        .title(chart_title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Magenta));
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+
+    if inner.width < 6 || inner.height < 4 {
+        return;
+    }
+
+    // Y-axis label column (4 chars wide: "10h│")
+    let y_axis_width: u16 = 4;
+    let chart_area = Rect::new(
+        inner.x + y_axis_width,
+        inner.y,
+        inner.width.saturating_sub(y_axis_width),
+        inner.height,
+    );
+
+    // Determine max value for scaling (at least 8h so the target line is visible)
+    let max_hours: f64 = data
+        .iter()
+        .map(|(_, h)| *h)
+        .fold(8.0f64, f64::max)
+        .ceil();
+
     let bar_data: Vec<Bar> = data
         .iter()
         .map(|(label, hours)| {
@@ -584,20 +612,80 @@ fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         TimeFrame::Month => 5,
     };
 
+    let max_value = (max_hours * 10.0) as u64;
+
     let bar_chart = BarChart::default()
-        .block(
-            Block::default()
-                .title(chart_title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Magenta)),
-        )
         .data(BarGroup::default().bars(&bar_data))
         .bar_width(bar_width)
         .bar_gap(1)
+        .max(max_value)
         .value_style(Style::default().fg(Color::White).bold())
         .label_style(Style::default().fg(Color::Gray));
 
-    frame.render_widget(bar_chart, area);
+    frame.render_widget(bar_chart, chart_area);
+
+    // The bar chart reserves 1 row for labels at the bottom and 1 row for values at the top
+    // The actual bar area is the rows in between
+    let bar_area_top = chart_area.y;
+    let bar_area_bottom = chart_area.y + chart_area.height.saturating_sub(2);
+    let bar_area_height = bar_area_bottom.saturating_sub(bar_area_top);
+
+    if bar_area_height == 0 {
+        return;
+    }
+
+    let buf = frame.buffer_mut();
+
+    // Draw y-axis labels
+    let y_axis_x = inner.x;
+    let step = if max_hours <= 10.0 { 2.0 } else { 4.0 };
+    let mut h = 0.0;
+    while h <= max_hours {
+        let frac = h / max_hours;
+        let y = bar_area_bottom - (frac * bar_area_height as f64).round() as u16;
+        if y >= bar_area_top && y <= bar_area_bottom {
+            let label = format!("{:>2}h", h as u32);
+            for (ci, ch) in label.chars().enumerate() {
+                let x = y_axis_x + ci as u16;
+                if x < y_axis_x + y_axis_width - 1 {
+                    buf[(x, y)]
+                        .set_char(ch)
+                        .set_style(Style::default().fg(Color::DarkGray));
+                }
+            }
+            buf[(y_axis_x + y_axis_width - 1, y)]
+                .set_char('┤')
+                .set_style(Style::default().fg(Color::DarkGray));
+        }
+        h += step;
+    }
+
+    // Draw vertical axis line
+    for y in bar_area_top..=bar_area_bottom {
+        let x = y_axis_x + y_axis_width - 1;
+        if buf[(x, y)].symbol() == " " {
+            buf[(x, y)]
+                .set_char('│')
+                .set_style(Style::default().fg(Color::DarkGray));
+        }
+    }
+
+    // Draw dashed 8h target line
+    let target_hours = 8.0;
+    if target_hours <= max_hours {
+        let frac = target_hours / max_hours;
+        let target_y = bar_area_bottom - (frac * bar_area_height as f64).round() as u16;
+        if target_y >= bar_area_top && target_y <= bar_area_bottom {
+            for x in chart_area.x..(chart_area.x + chart_area.width) {
+                let cell = &buf[(x, target_y)];
+                if cell.symbol() == " " {
+                    buf[(x, target_y)]
+                        .set_char('╌')
+                        .set_style(Style::default().fg(Color::Yellow));
+                }
+            }
+        }
+    }
 }
 
 fn render_project_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
