@@ -366,6 +366,20 @@ fn main() -> io::Result<()> {
                         KeyCode::Char('m') | KeyCode::Char('3') => {
                             app.timeframe = TimeFrame::Month;
                         }
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            app.timeframe = match app.timeframe {
+                                TimeFrame::Week => TimeFrame::Day,
+                                TimeFrame::Month => TimeFrame::Week,
+                                TimeFrame::Day => TimeFrame::Day,
+                            };
+                        }
+                        KeyCode::Right | KeyCode::Char('l') => {
+                            app.timeframe = match app.timeframe {
+                                TimeFrame::Day => TimeFrame::Week,
+                                TimeFrame::Week => TimeFrame::Month,
+                                TimeFrame::Month => TimeFrame::Month,
+                            };
+                        }
                         KeyCode::Up | KeyCode::Char('k') => app.preset_up(),
                         KeyCode::Down | KeyCode::Char('j') => app.preset_down(),
                         KeyCode::Enter => app.start_selected_preset(),
@@ -482,7 +496,7 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
     render_presets(frame, right_layout[1], app);
 
     // Footer
-    let footer = Paragraph::new(" [d] Day  [w] Week  [m] Month  [↑/↓] Select  [Enter] Start  [s] Stop  [q] Quit")
+    let footer = Paragraph::new(" [←/→] Timeframe  [d] Day  [w] Week  [m] Month  [↑/↓] Select  [Enter] Start  [s] Stop  [q] Quit")
         .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, outer[3]);
 }
