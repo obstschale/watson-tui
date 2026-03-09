@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod presets;
+
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
@@ -99,62 +101,7 @@ fn load_frames() -> Vec<Frame> {
         .collect()
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
-struct Preset {
-    project: String,
-    #[serde(default)]
-    tags: Vec<String>,
-}
-
-impl Preset {
-    fn display(&self) -> String {
-        if self.tags.is_empty() {
-            self.project.clone()
-        } else {
-            format!("{} +{}", self.project, self.tags.join(" +"))
-        }
-    }
-
-    fn start(&self) {
-        let mut cmd = Command::new("watson");
-        cmd.arg("start").arg(&self.project);
-        for tag in &self.tags {
-            cmd.arg(format!("+{}", tag));
-        }
-        let _ = cmd.output();
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct PresetsConfig {
-    #[serde(default)]
-    preset: Vec<Preset>,
-}
-
-fn load_presets() -> Vec<Preset> {
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("presets.toml")))
-        .unwrap_or_else(|| PathBuf::from("presets.toml"));
-
-    // Try next to executable first, then current directory
-    let candidates = [
-        path.clone(),
-        PathBuf::from("presets.toml"),
-        dirs::home_dir()
-            .map(|h| h.join(".config/watson-tui/presets.toml"))
-            .unwrap_or_default(),
-    ];
-
-    for candidate in &candidates {
-        if let Ok(data) = fs::read_to_string(candidate) {
-            if let Ok(config) = toml::from_str::<PresetsConfig>(&data) {
-                return config.preset;
-            }
-        }
-    }
-    Vec::new()
-}
+use presets::{Preset, load_presets};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TimeFrame {
