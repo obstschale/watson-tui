@@ -119,18 +119,38 @@ impl TimeFrame {
         }
     }
 
-    fn date_range(&self) -> (NaiveDate, NaiveDate) {
+    fn date_range(&self, offset: i32) -> (NaiveDate, NaiveDate) {
         let today = Local::now().date_naive();
         match self {
-            TimeFrame::Day => (today, today),
+            TimeFrame::Day => {
+                let day = today + chrono::Duration::days(offset as i64);
+                (day, day)
+            }
             TimeFrame::Week => {
                 let days_since_monday = today.weekday().num_days_from_monday();
-                let start = today - chrono::Duration::days(days_since_monday as i64);
-                (start, today)
+                let this_monday = today - chrono::Duration::days(days_since_monday as i64);
+                let monday = this_monday + chrono::Duration::weeks(offset as i64);
+                let sunday = monday + chrono::Duration::days(6);
+                (monday, sunday)
             }
             TimeFrame::Month => {
-                let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
-                (start, today)
+                let mut year = today.year();
+                let mut month = today.month() as i32 + offset;
+                while month < 1 {
+                    month += 12;
+                    year -= 1;
+                }
+                while month > 12 {
+                    month -= 12;
+                    year += 1;
+                }
+                let start = NaiveDate::from_ymd_opt(year, month as u32, 1).unwrap();
+                let end = if month == 12 {
+                    NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+                } else {
+                    NaiveDate::from_ymd_opt(year, month as u32 + 1, 1).unwrap()
+                } - chrono::Duration::days(1);
+                (start, end)
             }
         }
     }
@@ -139,8 +159,10 @@ impl TimeFrame {
 struct App {
     frames: Vec<Frame>,
     timeframe: TimeFrame,
+    timeframe_offset: i32,
     presets: Vec<Preset>,
     preset_selected: usize,
+    show_help: bool,
 }
 
 impl App {
@@ -148,8 +170,10 @@ impl App {
         Self {
             frames: load_frames(),
             timeframe: TimeFrame::Week,
+            timeframe_offset: 0,
             presets: load_presets(),
             preset_selected: 0,
+            show_help: false,
         }
     }
 
@@ -180,7 +204,7 @@ impl App {
     }
 
     fn filtered_frames(&self) -> Vec<&Frame> {
-        let (start, end) = self.timeframe.date_range();
+        let (start, end) = self.timeframe.date_range(self.timeframe_offset);
         self.frames
             .iter()
             .filter(|f| {
@@ -209,7 +233,7 @@ impl App {
     }
 
     fn chart_data(&self) -> Vec<(String, f64)> {
-        let (start, end) = self.timeframe.date_range();
+        let (start, end) = self.timeframe.date_range(self.timeframe_offset);
         let now = Local::now();
         let current_timer = load_current_timer();
 
@@ -250,6 +274,31 @@ impl App {
                 }
             }
             result.push((label, hours));
+            day += chrono::Duration::days(1);
+        }
+        result
+    }
+
+    fn calendar_data(&self) -> Vec<(NaiveDate, f64)> {
+        let (start, end) = self.timeframe.date_range(self.timeframe_offset);
+        let now = Local::now();
+        let current_timer = load_current_timer();
+
+        let mut result = Vec::new();
+        let mut day = start;
+        while day <= end {
+            let mut hours: f64 = self
+                .frames
+                .iter()
+                .filter(|f| f.start.date_naive() == day)
+                .map(|f| f.duration_hours())
+                .sum();
+            if let Some(ref timer) = current_timer {
+                if timer.start.date_naive() == day {
+                    hours += (now - timer.start).num_seconds() as f64 / 3600.0;
+                }
+            }
+            result.push((day, hours));
             day += chrono::Duration::days(1);
         }
         result
@@ -314,36 +363,44 @@ fn main() -> io::Result<()> {
         if event::poll(Duration::from_millis(250))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        KeyCode::Char('d') | KeyCode::Char('1') => {
-                            app.timeframe = TimeFrame::Day;
+                    if app.show_help {
+                        match key.code {
+                            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                                app.show_help = false;
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char('w') | KeyCode::Char('2') => {
-                            app.timeframe = TimeFrame::Week;
+                    } else {
+                        match key.code {
+                            KeyCode::Char('q') | KeyCode::Esc => break,
+                            KeyCode::Char('?') => app.show_help = true,
+                            KeyCode::Char('d') | KeyCode::Char('1') => {
+                                app.timeframe = TimeFrame::Day;
+                                app.timeframe_offset = 0;
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('2') => {
+                                app.timeframe = TimeFrame::Week;
+                                app.timeframe_offset = 0;
+                            }
+                            KeyCode::Char('m') | KeyCode::Char('3') => {
+                                app.timeframe = TimeFrame::Month;
+                                app.timeframe_offset = 0;
+                            }
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                app.timeframe_offset -= 1;
+                            }
+                            KeyCode::Right | KeyCode::Char('l') => {
+                                app.timeframe_offset += 1;
+                            }
+                            KeyCode::Char('t') => {
+                                app.timeframe_offset = 0;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => app.preset_up(),
+                            KeyCode::Down | KeyCode::Char('j') => app.preset_down(),
+                            KeyCode::Enter => app.start_selected_preset(),
+                            KeyCode::Char('s') => app.stop_timer(),
+                            _ => {}
                         }
-                        KeyCode::Char('m') | KeyCode::Char('3') => {
-                            app.timeframe = TimeFrame::Month;
-                        }
-                        KeyCode::Left | KeyCode::Char('h') => {
-                            app.timeframe = match app.timeframe {
-                                TimeFrame::Week => TimeFrame::Day,
-                                TimeFrame::Month => TimeFrame::Week,
-                                TimeFrame::Day => TimeFrame::Day,
-                            };
-                        }
-                        KeyCode::Right | KeyCode::Char('l') => {
-                            app.timeframe = match app.timeframe {
-                                TimeFrame::Day => TimeFrame::Week,
-                                TimeFrame::Week => TimeFrame::Month,
-                                TimeFrame::Month => TimeFrame::Month,
-                            };
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => app.preset_up(),
-                        KeyCode::Down | KeyCode::Char('j') => app.preset_down(),
-                        KeyCode::Enter => app.start_selected_preset(),
-                        KeyCode::Char('s') => app.stop_timer(),
-                        _ => {}
                     }
                 }
             }
@@ -442,8 +499,12 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
     // Stats box
     render_stats(frame, left_layout[0], app);
 
-    // Bar chart
-    render_daily_chart(frame, left_layout[1], app);
+    // Chart / Calendar
+    if app.timeframe == TimeFrame::Month {
+        render_calendar(frame, left_layout[1], app);
+    } else {
+        render_daily_chart(frame, left_layout[1], app);
+    }
 
     // Right panel: projects + presets
     let right_layout = Layout::default()
@@ -455,9 +516,60 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
     render_presets(frame, right_layout[1], app);
 
     // Footer
-    let footer = Paragraph::new(" [←/→] Timeframe  [d] Day  [w] Week  [m] Month  [↑/↓] Select  [Enter] Start  [s] Stop  [q] Quit")
+    let footer = Paragraph::new(" [←/→] Navigate  [d] Day  [w] Week  [m] Month  [t] Today  [↑/↓] Select  [Enter] Start  [s] Stop  [?] Help  [q] Quit")
         .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, outer[3]);
+
+    // Help overlay
+    if app.show_help {
+        render_help(frame, area);
+    }
+}
+
+fn render_help(frame: &mut ratatui::Frame, area: Rect) {
+    let help_width = 52_u16;
+    let help_height = 22_u16;
+    let popup_x = area.x + area.width.saturating_sub(help_width) / 2;
+    let popup_y = area.y + area.height.saturating_sub(help_height) / 2;
+    let popup_area = Rect::new(popup_x, popup_y, help_width.min(area.width), help_height.min(area.height));
+
+    frame.render_widget(Clear, popup_area);
+
+    let key_style = Style::default().fg(Color::Cyan).bold();
+    let desc_style = Style::default().fg(Color::White);
+    let section_style = Style::default().fg(Color::Yellow).bold();
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled("  Navigation", section_style)),
+        Line::from(vec![Span::styled("    ←  h  ", key_style), Span::styled("Previous period", desc_style)]),
+        Line::from(vec![Span::styled("    →  l  ", key_style), Span::styled("Next period", desc_style)]),
+        Line::from(vec![Span::styled("    t     ", key_style), Span::styled("Jump to today", desc_style)]),
+        Line::from(""),
+        Line::from(Span::styled("  Time Frame", section_style)),
+        Line::from(vec![Span::styled("    d  1  ", key_style), Span::styled("Day view", desc_style)]),
+        Line::from(vec![Span::styled("    w  2  ", key_style), Span::styled("Week view", desc_style)]),
+        Line::from(vec![Span::styled("    m  3  ", key_style), Span::styled("Month view", desc_style)]),
+        Line::from(""),
+        Line::from(Span::styled("  Timer", section_style)),
+        Line::from(vec![Span::styled("    ↑  k  ", key_style), Span::styled("Select previous preset", desc_style)]),
+        Line::from(vec![Span::styled("    ↓  j  ", key_style), Span::styled("Select next preset", desc_style)]),
+        Line::from(vec![Span::styled("    Enter ", key_style), Span::styled("Start selected preset", desc_style)]),
+        Line::from(vec![Span::styled("    s     ", key_style), Span::styled("Stop current timer", desc_style)]),
+        Line::from(""),
+        Line::from(Span::styled("  General", section_style)),
+        Line::from(vec![Span::styled("    ?     ", key_style), Span::styled("Toggle this help", desc_style)]),
+        Line::from(vec![Span::styled("    q Esc ", key_style), Span::styled("Quit / Close help", desc_style)]),
+    ];
+
+    let block = Block::default()
+        .title(" Help ")
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let paragraph = Paragraph::new(lines).block(block);
+    frame.render_widget(paragraph, popup_area);
 }
 
 fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -489,7 +601,7 @@ fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) 
         })
         .collect();
 
-    let (start, end) = app.timeframe.date_range();
+    let (start, end) = app.timeframe.date_range(app.timeframe_offset);
     let range_label = if start == end {
         start.format("%d.%m.%Y").to_string()
     } else {
@@ -499,7 +611,19 @@ fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) 
     let mut all_spans = vec![Span::raw(" ")];
     all_spans.extend(spans);
     all_spans.push(Span::styled(
-        format!("  │  {}", range_label),
+        "  │  ◀ ",
+        Style::default().fg(Color::DarkGray),
+    ));
+    all_spans.push(Span::styled(
+        range_label,
+        if app.timeframe_offset == 0 {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default().fg(Color::Yellow)
+        },
+    ));
+    all_spans.push(Span::styled(
+        " ▶",
         Style::default().fg(Color::DarkGray),
     ));
 
@@ -551,10 +675,23 @@ fn render_stats(frame: &mut ratatui::Frame, area: Rect, app: &App) {
 fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let data = app.chart_data();
 
-    let chart_title = match app.timeframe {
-        TimeFrame::Day => " Today ",
-        TimeFrame::Week => " This Week ",
-        TimeFrame::Month => " This Month ",
+    let (range_start, range_end) = app.timeframe.date_range(app.timeframe_offset);
+    let chart_title = if app.timeframe_offset == 0 {
+        match app.timeframe {
+            TimeFrame::Day => " Today ".to_string(),
+            TimeFrame::Week => " This Week ".to_string(),
+            TimeFrame::Month => " This Month ".to_string(),
+        }
+    } else {
+        match app.timeframe {
+            TimeFrame::Day => format!(" {} ", range_start.format("%a %d %b %Y")),
+            TimeFrame::Week => format!(
+                " {} – {} ",
+                range_start.format("%d %b"),
+                range_end.format("%d %b %Y")
+            ),
+            TimeFrame::Month => format!(" {} ", range_start.format("%B %Y")),
+        }
     };
 
     // Outer block for the whole chart area
@@ -675,6 +812,193 @@ fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
                 }
             }
         }
+    }
+}
+
+fn heatmap_color(hours: f64) -> Color {
+    if hours <= 0.0 {
+        Color::DarkGray
+    } else if hours < 2.0 {
+        Color::Indexed(22) // dark green
+    } else if hours < 4.0 {
+        Color::Indexed(28) // medium green
+    } else if hours < 6.0 {
+        Color::Indexed(34) // green
+    } else if hours < 8.0 {
+        Color::Indexed(40) // bright green
+    } else {
+        Color::Indexed(46) // vivid green
+    }
+}
+
+fn render_calendar(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    let (range_start, range_end) = app.timeframe.date_range(app.timeframe_offset);
+    let chart_title = if app.timeframe_offset == 0 {
+        " This Month ".to_string()
+    } else {
+        format!(" {} ", range_start.format("%B %Y"))
+    };
+
+    let outer_block = Block::default()
+        .title(chart_title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Magenta));
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+
+    if inner.width < 28 || inner.height < 3 {
+        return;
+    }
+
+    let data = app.calendar_data();
+    let hours_map: HashMap<NaiveDate, f64> = data.into_iter().collect();
+    let today = Local::now().date_naive();
+
+    // Square cells: col_width determined by available width, row_height ≈ col_width/2
+    // because terminal characters are roughly twice as tall as wide
+    let col_width = inner.width / 7;
+    let row_height = (col_width / 2).max(3);
+    let header_height: u16 = 1;
+
+    // Use 6 weeks (the maximum a month can span) for consistent row height
+    let first_day_weekday = range_start.weekday().num_days_from_monday();
+    let grid_start = range_start - chrono::Duration::days(first_day_weekday as i64);
+    let max_weeks: u16 = 6;
+    let legend_height: u16 = 1;
+    let needed_height = header_height + max_weeks * row_height + legend_height;
+
+    // If space is tight, shrink row_height but keep minimum of 3
+    let row_height = if needed_height > inner.height && inner.height > header_height + legend_height {
+        ((inner.height - header_height - legend_height) / max_weeks).max(3)
+    } else {
+        row_height
+    };
+
+    // Day-of-week header
+    let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let header_cells: Vec<Cell> = day_names
+        .iter()
+        .map(|name| {
+            Cell::from(Span::styled(
+                format!("{:^width$}", name, width = col_width as usize),
+                Style::default().fg(Color::Yellow).bold(),
+            ))
+        })
+        .collect();
+    let header_row = Row::new(header_cells).height(header_height);
+
+    // Build week rows
+    let mut rows: Vec<Row> = Vec::new();
+    let mut current = grid_start;
+    let col_w = col_width as usize;
+
+    loop {
+        let mut cells: Vec<Cell> = Vec::new();
+        for _col in 0..7 {
+            let in_month = current >= range_start && current <= range_end;
+            let hours = hours_map.get(&current).copied().unwrap_or(0.0);
+
+            let has_hours = in_month && hours > 0.0;
+            let bg_color = if has_hours {
+                heatmap_color(hours)
+            } else {
+                Color::Reset
+            };
+
+            // Build multi-line cell content: pad top, day number, hours, pad bottom
+            let mut lines: Vec<Line> = Vec::new();
+            let content_lines: u16 = if has_hours { 2 } else { 1 };
+            let top_pad = (row_height.saturating_sub(content_lines)) / 2;
+            let bottom_pad = row_height.saturating_sub(content_lines).saturating_sub(top_pad);
+
+            let blank_line = Line::from(Span::styled(
+                format!("{:width$}", "", width = col_w),
+                Style::default().bg(bg_color),
+            ));
+
+            for _ in 0..top_pad {
+                lines.push(blank_line.clone());
+            }
+
+            if !in_month {
+                lines.push(Line::from(Span::styled(
+                    format!("{:width$}", "", width = col_w),
+                    Style::default(),
+                )));
+            } else if has_hours {
+                let day_style = if current == today {
+                    Style::default().fg(Color::Black).bg(bg_color).bold().underlined()
+                } else {
+                    Style::default().fg(Color::Black).bg(bg_color).bold()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{:^width$}", current.day(), width = col_w),
+                    day_style,
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!("{:^width$}", format!("{:.1}h", hours), width = col_w),
+                    Style::default().fg(Color::Black).bg(bg_color),
+                )));
+            } else {
+                let day_style = if current == today {
+                    Style::default().fg(Color::White).bold().underlined()
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{:^width$}", current.day(), width = col_w),
+                    day_style,
+                )));
+            }
+
+            for _ in 0..bottom_pad {
+                lines.push(blank_line.clone());
+            }
+
+            cells.push(Cell::from(Text::from(lines)));
+            current += chrono::Duration::days(1);
+        }
+        rows.push(Row::new(cells).height(row_height));
+
+        if current > range_end {
+            break;
+        }
+    }
+
+    let actual_weeks = rows.len() as u16;
+    let table_height = header_height + actual_weeks * row_height;
+
+    let widths: Vec<Constraint> = (0..7).map(|_| Constraint::Length(col_width)).collect();
+
+    let table = Table::new(rows, &widths)
+        .header(header_row)
+        .column_spacing(0);
+
+    let table_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(table_height));
+    frame.render_widget(table, table_area);
+
+    // Legend below the table
+    let legend_y = inner.y + table_height;
+    if legend_y < inner.y + inner.height {
+        let legend_labels = [
+            ("0h", Color::DarkGray),
+            ("2h", Color::Indexed(22)),
+            ("4h", Color::Indexed(28)),
+            ("6h", Color::Indexed(34)),
+            ("8h", Color::Indexed(40)),
+            ("8h+", Color::Indexed(46)),
+        ];
+        let mut legend_spans: Vec<Span> = vec![Span::styled(" ", Style::default())];
+        for (label, color) in &legend_labels {
+            legend_spans.push(Span::styled("██", Style::default().fg(*color)));
+            legend_spans.push(Span::styled(
+                format!(" {} ", label),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let legend = Paragraph::new(Line::from(legend_spans));
+        let legend_area = Rect::new(inner.x, legend_y, inner.width, 1);
+        frame.render_widget(legend, legend_area);
     }
 }
 
