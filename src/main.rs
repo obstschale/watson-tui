@@ -101,7 +101,7 @@ fn load_frames() -> Vec<Frame> {
         .collect()
 }
 
-use presets::{Preset, load_presets};
+use presets::{GoalConfig, Preset, load_config};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TimeFrame {
@@ -163,17 +163,20 @@ struct App {
     presets: Vec<Preset>,
     preset_selected: usize,
     show_help: bool,
+    goal_config: GoalConfig,
 }
 
 impl App {
     fn new() -> Self {
+        let (presets, goal_config) = load_config();
         Self {
             frames: load_frames(),
             timeframe: TimeFrame::Week,
             timeframe_offset: 0,
-            presets: load_presets(),
+            presets,
             preset_selected: 0,
             show_help: false,
+            goal_config,
         }
     }
 
@@ -493,7 +496,7 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
 
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(0)])
+        .constraints([Constraint::Length(8), Constraint::Min(0)])
         .split(main_layout[0]);
 
     // Stats box
@@ -636,6 +639,47 @@ fn render_stats(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         .title(" Overview ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Calculate progress bar data based on selected period
+    let (range_start, range_end) = app.timeframe.date_range(app.timeframe_offset);
+    let today = Local::now().date_naive();
+    let period_includes_today = today >= range_start && today <= range_end;
+    let running_hours = if period_includes_today {
+        load_current_timer()
+            .map(|t| (Local::now() - t.start).num_seconds() as f64 / 3600.0)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    let filtered_hours = app.filtered_hours() + running_hours;
+
+    let (goal_label, current_hours, goal_hours) = match app.timeframe {
+        TimeFrame::Day => ("Day goal:", filtered_hours, app.goal_config.daily_goal_hours),
+        TimeFrame::Week => ("Week goal:", filtered_hours, app.goal_config.weekly_goal_hours),
+        TimeFrame::Month => ("Month goal:", filtered_hours, app.goal_config.weekly_goal_hours * 4.0),
+    };
+
+    let percentage = if goal_hours > 0.0 {
+        current_hours / goal_hours * 100.0
+    } else {
+        0.0
+    };
+
+    let progress_color = if percentage >= 100.0 {
+        Color::Green
+    } else if percentage >= 60.0 {
+        Color::Yellow
+    } else {
+        Color::Red
+    };
+
+    let current_h = current_hours as u32;
+    let current_m = ((current_hours - current_h as f64) * 60.0).round() as u32;
+    let goal_h = goal_hours as u32;
+    let goal_m = ((goal_hours - goal_h as f64) * 60.0).round() as u32;
 
     let text = vec![
         Line::from(vec![
@@ -668,8 +712,35 @@ fn render_stats(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         ]),
     ];
 
-    let paragraph = Paragraph::new(text).block(block).wrap(Wrap { trim: true });
-    frame.render_widget(paragraph, area);
+    // Split inner area: text lines on top, progress bar at bottom
+    let stats_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, stats_layout[0]);
+
+    // Progress bar line
+    let bar_area = stats_layout[1];
+    let label_text = format!("{:<16}", goal_label);
+    let label_width = label_text.len() as u16;
+    let progress_text = format!(" {:02}:{:02} / {:02}:{:02}  {:>3.0}%", current_h, current_m, goal_h, goal_m, percentage);
+    let progress_text_width = progress_text.len() as u16;
+    let bar_width = bar_area.width.saturating_sub(label_width + progress_text_width);
+
+    let filled = ((bar_width as f64 * percentage / 100.0).round() as u16).min(bar_width);
+    let empty = bar_width.saturating_sub(filled);
+
+    let bar_spans = vec![
+        Span::styled(label_text, Style::default().fg(Color::Gray)),
+        Span::styled("█".repeat(filled as usize), Style::default().fg(progress_color)),
+        Span::styled("░".repeat(empty as usize), Style::default().fg(Color::DarkGray)),
+        Span::styled(progress_text, Style::default().fg(progress_color).bold()),
+    ];
+
+    let bar_line = Paragraph::new(Line::from(bar_spans));
+    frame.render_widget(bar_line, bar_area);
 }
 
 fn render_daily_chart(frame: &mut ratatui::Frame, area: Rect, app: &App) {
