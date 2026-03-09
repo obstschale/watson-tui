@@ -63,24 +63,14 @@ watson stop
 
 ### Quick Start Presets
 
-Define your project presets in a `presets.toml` file. The TUI looks for it in these locations (first match wins):
+Define your project presets in `~/.config/watson-tui/presets.json`:
 
-1. Next to the executable
-2. Current working directory
-3. `~/.config/watson-tui/presets.toml`
-
-```toml
-[[preset]]
-project = "CS"
-tags = []
-
-[[preset]]
-project = "CS"
-tags = ["meeting"]
-
-[[preset]]
-project = "DEV"
-tags = ["coding"]
+```json
+[
+  { "project": "CS", "tags": [] },
+  { "project": "CS", "tags": ["meeting"] },
+  { "project": "DEV", "tags": ["coding"] }
+]
 ```
 
 Select a preset with `↑`/`↓` and press `Enter` to start a Watson timer.
