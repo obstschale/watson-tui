@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 mod presets;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+    MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -156,6 +159,28 @@ impl TimeFrame {
     }
 }
 
+struct ClickableRegions {
+    timeframe_tabs: Vec<(Rect, TimeFrame)>,
+    nav_prev: Rect,
+    nav_next: Rect,
+    preset_area: Rect,
+    preset_row_height: u16,
+    preset_border_top: u16,
+}
+
+impl Default for ClickableRegions {
+    fn default() -> Self {
+        Self {
+            timeframe_tabs: Vec::new(),
+            nav_prev: Rect::default(),
+            nav_next: Rect::default(),
+            preset_area: Rect::default(),
+            preset_row_height: 1,
+            preset_border_top: 0,
+        }
+    }
+}
+
 struct App {
     frames: Vec<Frame>,
     timeframe: TimeFrame,
@@ -165,6 +190,7 @@ struct App {
     show_help: bool,
     goal_config: GoalConfig,
     status_message: Option<(String, Instant)>,
+    click_regions: ClickableRegions,
 }
 
 impl App {
@@ -179,6 +205,7 @@ impl App {
             show_help: false,
             goal_config,
             status_message: None,
+            click_regions: ClickableRegions::default(),
         }
     }
 
@@ -355,7 +382,7 @@ impl App {
 fn main() -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -385,11 +412,11 @@ fn main() -> io::Result<()> {
             app.reload();
         }
 
-        terminal.draw(|frame| ui(frame, &app))?;
+        terminal.draw(|frame| ui(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.show_help {
                         match key.code {
                             KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
@@ -430,16 +457,72 @@ fn main() -> io::Result<()> {
                         }
                     }
                 }
+                Event::Mouse(mouse) => {
+                    if app.show_help {
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                            app.show_help = false;
+                        }
+                    } else {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                let col = mouse.column;
+                                let row = mouse.row;
+                                // Timeframe tabs
+                                for (rect, timeframe) in &app.click_regions.timeframe_tabs {
+                                    if rect_contains(rect, col, row) {
+                                        app.timeframe = *timeframe;
+                                        app.timeframe_offset = 0;
+                                        break;
+                                    }
+                                }
+                                // Navigation arrows
+                                if rect_contains(&app.click_regions.nav_prev, col, row) {
+                                    app.timeframe_offset -= 1;
+                                } else if rect_contains(&app.click_regions.nav_next, col, row) {
+                                    app.timeframe_offset += 1;
+                                }
+                                // Preset list click
+                                let preset_area = app.click_regions.preset_area;
+                                if rect_contains(&preset_area, col, row) {
+                                    let row_offset = row.saturating_sub(app.click_regions.preset_border_top);
+                                    let index = (row_offset / app.click_regions.preset_row_height) as usize;
+                                    if index < app.presets.len() {
+                                        if app.preset_selected == index {
+                                            app.start_selected_preset();
+                                        } else {
+                                            app.preset_selected = index;
+                                        }
+                                    }
+                                }
+                            }
+                            MouseEventKind::ScrollUp => app.preset_up(),
+                            MouseEventKind::ScrollDown => app.preset_down(),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     Ok(())
 }
 
-fn ui(frame: &mut ratatui::Frame, app: &App) {
+fn rect_contains(rect: &Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && column < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+fn ui(frame: &mut ratatui::Frame, app: &mut App) {
     let area = frame.area();
 
     let outer = Layout::default()
@@ -549,7 +632,7 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
             Span::styled(status, Style::default().fg(Color::White).bold()),
         ]))
     } else {
-        Paragraph::new(" [←/→] Navigate  [d] Day  [w] Week  [m] Month  [t] Today  [↑/↓] Select  [Enter] Start  [s] Stop  [?] Help  [q] Quit")
+        Paragraph::new(" [←/→] Navigate  [d] Day  [w] Week  [m] Month  [t] Today  [↑/↓] Select  [Enter/Click] Start  [s] Stop  [?] Help  [q] Quit")
             .style(Style::default().fg(Color::DarkGray))
     };
     frame.render_widget(footer_widget, outer[3]);
@@ -606,8 +689,13 @@ fn render_help(frame: &mut ratatui::Frame, area: Rect) {
     frame.render_widget(paragraph, popup_area);
 }
 
-fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let options = [TimeFrame::Day, TimeFrame::Week, TimeFrame::Month];
+
+    // Track horizontal cursor to record click regions for each tab
+    let mut cursor_x = area.x + 1; // leading space
+    app.click_regions.timeframe_tabs.clear();
+
     let spans: Vec<Span> = options
         .iter()
         .flat_map(|tf| {
@@ -627,9 +715,16 @@ fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) 
                 TimeFrame::Week => "w",
                 TimeFrame::Month => "m",
             };
+            let key_text = format!(" [{}] ", k);
+            let label_text = format!("{} ", tf.label());
+            let tab_width = key_text.len() as u16 + label_text.len() as u16;
+            app.click_regions
+                .timeframe_tabs
+                .push((Rect::new(cursor_x, area.y, tab_width, 1), *tf));
+            cursor_x += tab_width + 1; // +1 for separator space
             vec![
-                Span::styled(format!(" [{}] ", k), key),
-                Span::styled(format!("{} ", tf.label()), style),
+                Span::styled(key_text, key),
+                Span::styled(label_text, style),
                 Span::raw(" "),
             ]
         })
@@ -642,10 +737,22 @@ fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) 
         format!("{} – {}", start.format("%d.%m.%Y"), end.format("%d.%m.%Y"))
     };
 
+    let nav_prev_text = "  │  ◀ ";
+    let nav_prev_x = cursor_x;
+    let nav_prev_width = nav_prev_text.chars().count() as u16;
+    // The clickable ◀ is at the end of this span
+    app.click_regions.nav_prev = Rect::new(nav_prev_x, area.y, nav_prev_width, 1);
+
+    let nav_next_text = " ▶";
+    let range_label_width = range_label.chars().count() as u16;
+    let nav_next_x = nav_prev_x + nav_prev_width + range_label_width;
+    let nav_next_width = nav_next_text.chars().count() as u16;
+    app.click_regions.nav_next = Rect::new(nav_next_x, area.y, nav_next_width, 1);
+
     let mut all_spans = vec![Span::raw(" ")];
     all_spans.extend(spans);
     all_spans.push(Span::styled(
-        "  │  ◀ ",
+        nav_prev_text,
         Style::default().fg(Color::DarkGray),
     ));
     all_spans.push(Span::styled(
@@ -657,7 +764,7 @@ fn render_timeframe_selector(frame: &mut ratatui::Frame, area: Rect, app: &App) 
         },
     ));
     all_spans.push(Span::styled(
-        " ▶",
+        nav_next_text,
         Style::default().fg(Color::DarkGray),
     ));
 
@@ -1133,7 +1240,14 @@ fn render_project_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     frame.render_widget(table, area);
 }
 
-fn render_presets(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_presets(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    // Record preset click region: inner area (excluding border)
+    // Border is 1 cell on each side
+    let inner_area = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(2));
+    app.click_regions.preset_area = inner_area;
+    app.click_regions.preset_border_top = inner_area.y;
+    app.click_regions.preset_row_height = 1;
+
     let rows: Vec<Row> = app
         .presets
         .iter()
