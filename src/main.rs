@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod presets;
 
@@ -164,6 +164,7 @@ struct App {
     preset_selected: usize,
     show_help: bool,
     goal_config: GoalConfig,
+    status_message: Option<(String, Instant)>,
 }
 
 impl App {
@@ -177,6 +178,7 @@ impl App {
             preset_selected: 0,
             show_help: false,
             goal_config,
+            status_message: None,
         }
     }
 
@@ -196,14 +198,36 @@ impl App {
         }
     }
 
-    fn start_selected_preset(&self) {
+    fn start_selected_preset(&mut self) {
         if let Some(preset) = self.presets.get(self.preset_selected) {
+            let display = preset.display();
             preset.start();
+            self.status_message = Some((format!("Timer started: {}", display), Instant::now()));
         }
     }
 
-    fn stop_timer(&self) {
+    fn stop_timer(&mut self) {
+        let timer = load_current_timer();
         let _ = Command::new("watson").arg("stop").output();
+        if let Some(timer) = timer {
+            let display = if timer.tags.is_empty() {
+                timer.project
+            } else {
+                format!("{} +{}", timer.project, timer.tags.join(" +"))
+            };
+            self.status_message = Some((format!("Timer stopped: {}", display), Instant::now()));
+        } else {
+            self.status_message = Some(("No timer running".to_string(), Instant::now()));
+        }
+    }
+
+    fn active_status(&self) -> Option<&str> {
+        if let Some((ref message, ref timestamp)) = self.status_message {
+            if timestamp.elapsed() < Duration::from_secs(3) {
+                return Some(message);
+            }
+        }
+        None
     }
 
     fn filtered_frames(&self) -> Vec<&Frame> {
@@ -519,9 +543,16 @@ fn ui(frame: &mut ratatui::Frame, app: &App) {
     render_presets(frame, right_layout[1], app);
 
     // Footer
-    let footer = Paragraph::new(" [←/→] Navigate  [d] Day  [w] Week  [m] Month  [t] Today  [↑/↓] Select  [Enter] Start  [s] Stop  [?] Help  [q] Quit")
-        .style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(footer, outer[3]);
+    let footer_widget = if let Some(status) = app.active_status() {
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ✓ ", Style::default().fg(Color::Green).bold()),
+            Span::styled(status, Style::default().fg(Color::White).bold()),
+        ]))
+    } else {
+        Paragraph::new(" [←/→] Navigate  [d] Day  [w] Week  [m] Month  [t] Today  [↑/↓] Select  [Enter] Start  [s] Stop  [?] Help  [q] Quit")
+            .style(Style::default().fg(Color::DarkGray))
+    };
+    frame.render_widget(footer_widget, outer[3]);
 
     // Help overlay
     if app.show_help {
