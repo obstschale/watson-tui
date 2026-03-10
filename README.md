@@ -4,7 +4,7 @@ A terminal dashboard for [Watson](https://github.com/jazzband/Watson) – the CL
 
 ## Features
 
-- **Overview panel** — total frames, total hours, current week & month
+- **Overview panel** — total frames, total hours, current week & month, goal progress bar
 - **Bar chart** — hours per day for the last 7 days
 - **Project table** — all projects sorted by tracked hours
 - **Timeframe selection** — switch between day, week, and month views
@@ -66,14 +66,20 @@ watson stop
 Define your project presets in `~/.config/watson-tui/presets.json`:
 
 ```json
-[
-  { "project": "CS", "tags": [] },
-  { "project": "CS", "tags": ["meeting"] },
-  { "project": "DEV", "tags": ["coding"] }
-]
+{
+  "presets": [
+    { "project": "CS", "tags": [] },
+    { "project": "CS", "tags": ["meeting"] },
+    { "project": "DEV", "tags": ["coding"] }
+  ],
+  "daily_goal_hours": 8,
+  "weekly_goal_hours": 40
+}
 ```
 
 Select a preset with `↑`/`↓` and press `Enter` to start a Watson timer.
+
+The `daily_goal_hours` and `weekly_goal_hours` values configure the goal progress bar shown in the Overview panel. Both are optional and default to 8h/day and 40h/week.
 
 ## License
 
