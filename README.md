@@ -1,5 +1,7 @@
 # 🕐 Watson TUI
 
+> **⚠️ Disclaimer:** This entire project is vibe coded. If you're not comfortable using vibe-coded applications, you should not install or use this. This is a private side project — the code is simply shared for interested users. Use at your own risk.
+
 A terminal dashboard for [Watson](https://github.com/jazzband/Watson) – the CLI time tracking tool. Built with [Ratatui](https://ratatui.rs/).
 
 ## Features
@@ -50,16 +52,22 @@ watson stop
 
 ### Keybindings
 
-| Key            | Action                          |
-|----------------|---------------------------------|
-| `d` / `1`      | Day view                        |
-| `w` / `2`      | Week view                       |
-| `m` / `3`      | Month view                      |
-| `↑` / `k`      | Select previous preset          |
-| `↓` / `j`      | Select next preset              |
-| `Enter`        | Start timer with selected preset|
-| `s`            | Stop current timer              |
-| `q` / `Esc`    | Quit                            |
+| Key            | Action                           |
+|----------------|----------------------------------|
+| `d` / `1`      | Day view                         |
+| `w` / `2`      | Week view                        |
+| `m` / `3`      | Month view                       |
+| `←` / `h`      | Previous time period             |
+| `→` / `l`      | Next time period                 |
+| `t`            | Jump to today                    |
+| `Tab`          | Next pane                        |
+| `Shift+Tab`    | Previous pane                    |
+| `↑` / `k`      | Navigate up in focused pane      |
+| `↓` / `j`      | Navigate down in focused pane    |
+| `Enter`        | Select / start timer with preset |
+| `s`            | Stop current timer               |
+| `?`            | Toggle help screen               |
+| `q` / `Esc`    | Quit                             |
 
 ### Quick Start Presets
 
