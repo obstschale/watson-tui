@@ -358,6 +358,15 @@ impl App {
         result
     }
 
+    fn today_hours(&self) -> f64 {
+        let today = Local::now().date_naive();
+        self.frames
+            .iter()
+            .filter(|f| f.start.date_naive() == today)
+            .map(|f| f.duration_hours())
+            .sum()
+    }
+
     fn this_week_hours(&self) -> f64 {
         let now = Local::now();
         let week = now.iso_week().week();
@@ -543,18 +552,28 @@ fn ui(frame: &mut ratatui::Frame, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
 
-    // Weekly total including running timer
+    // Daily and weekly totals including running timer
     let running_hours = timer
         .as_ref()
         .map(|t| (Local::now() - t.start).num_seconds() as f64 / 3600.0)
         .unwrap_or(0.0);
+    let day_total = app.today_hours() + running_hours;
+    let day_h = day_total as u32;
+    let day_m = ((day_total - day_h as f64) * 60.0).round() as u32;
     let week_total = app.this_week_hours() + running_hours;
     let week_h = week_total as u32;
     let week_m = ((week_total - week_h as f64) * 60.0).round() as u32;
-    let week_span = Span::styled(
-        format!("  Week: {:02}:{:02} ", week_h, week_m),
-        Style::default().fg(Color::Yellow).bold(),
-    );
+    let totals_spans = vec![
+        Span::styled(
+            format!("  Day: {:02}:{:02}", day_h, day_m),
+            Style::default().fg(Color::Yellow).bold(),
+        ),
+        Span::styled("  │", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("  Week: {:02}:{:02} ", week_h, week_m),
+            Style::default().fg(Color::Yellow).bold(),
+        ),
+    ];
 
     if let Some(ref t) = timer {
         let elapsed = Local::now() - t.start;
@@ -566,7 +585,7 @@ fn ui(frame: &mut ratatui::Frame, app: &mut App) {
         } else {
             format!(" [{}]", t.tags.join(", "))
         };
-        let timer_line = Line::from(vec![
+        let mut timer_spans = vec![
             Span::raw(" "),
             Span::styled("● ", Style::default().fg(Color::Green)),
             Span::styled(&t.project, Style::default().fg(Color::White).bold()),
@@ -576,18 +595,20 @@ fn ui(frame: &mut ratatui::Frame, app: &mut App) {
                 Style::default().fg(Color::Green).bold(),
             ),
             Span::styled("  │", Style::default().fg(Color::DarkGray)),
-            week_span,
-        ]);
+        ];
+        timer_spans.extend(totals_spans);
+        let timer_line = Line::from(timer_spans);
         let timer_widget = Paragraph::new(timer_line).block(title_block);
         frame.render_widget(timer_widget, outer[0]);
     } else {
-        let idle_line = Line::from(vec![
+        let mut idle_spans = vec![
             Span::raw(" "),
             Span::styled("○ ", Style::default().fg(Color::DarkGray)),
             Span::styled("No timer running", Style::default().fg(Color::DarkGray)),
             Span::styled("  │", Style::default().fg(Color::DarkGray)),
-            week_span,
-        ]);
+        ];
+        idle_spans.extend(totals_spans);
+        let idle_line = Line::from(idle_spans);
         let idle_widget = Paragraph::new(idle_line).block(title_block);
         frame.render_widget(idle_widget, outer[0]);
     }
@@ -868,14 +889,65 @@ fn render_stats(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let bar_width = bar_area.width.saturating_sub(label_width + progress_text_width);
 
     let filled = ((bar_width as f64 * percentage / 100.0).round() as u16).min(bar_width);
-    let empty = bar_width.saturating_sub(filled);
 
-    let bar_spans = vec![
+    let mut bar_spans = vec![
         Span::styled(label_text, Style::default().fg(Color::Gray)),
-        Span::styled("█".repeat(filled as usize), Style::default().fg(progress_color)),
-        Span::styled("░".repeat(empty as usize), Style::default().fg(Color::DarkGray)),
-        Span::styled(progress_text, Style::default().fg(progress_color).bold()),
     ];
+
+    // For week view, add hairlines at each daily goal boundary
+    if matches!(app.timeframe, TimeFrame::Week) && goal_hours > 0.0 {
+        let daily_goal = app.goal_config.daily_goal_hours;
+        let num_days = 5u16;
+        let mut hairline_positions: Vec<u16> = (1..num_days)
+            .map(|day| ((day as f64 * daily_goal / goal_hours) * bar_width as f64).round() as u16)
+            .filter(|&pos| pos > 0 && pos < bar_width)
+            .collect();
+        hairline_positions.dedup();
+
+        let mut col = 0u16;
+        for pos in &hairline_positions {
+            let segment_end = *pos;
+            if col < segment_end {
+                let seg_len = segment_end - col;
+                let filled_in_seg = if col < filled { (filled - col).min(seg_len) } else { 0 };
+                let empty_in_seg = seg_len - filled_in_seg;
+                if filled_in_seg > 0 {
+                    bar_spans.push(Span::styled("█".repeat(filled_in_seg as usize), Style::default().fg(progress_color)));
+                }
+                if empty_in_seg > 0 {
+                    bar_spans.push(Span::styled("░".repeat(empty_in_seg as usize), Style::default().fg(Color::DarkGray)));
+                }
+            }
+            // Hairline: use thin pipe character
+            if col < bar_width {
+                let hairline_style = if *pos <= filled {
+                    Style::default().fg(Color::Black)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                bar_spans.push(Span::styled("│", hairline_style));
+            }
+            col = segment_end + 1;
+        }
+        // Remaining segment after last hairline
+        if col < bar_width {
+            let remaining = bar_width - col;
+            let filled_in_seg = if col < filled { (filled - col).min(remaining) } else { 0 };
+            let empty_in_seg = remaining - filled_in_seg;
+            if filled_in_seg > 0 {
+                bar_spans.push(Span::styled("█".repeat(filled_in_seg as usize), Style::default().fg(progress_color)));
+            }
+            if empty_in_seg > 0 {
+                bar_spans.push(Span::styled("░".repeat(empty_in_seg as usize), Style::default().fg(Color::DarkGray)));
+            }
+        }
+    } else {
+        let empty = bar_width.saturating_sub(filled);
+        bar_spans.push(Span::styled("█".repeat(filled as usize), Style::default().fg(progress_color)));
+        bar_spans.push(Span::styled("░".repeat(empty as usize), Style::default().fg(Color::DarkGray)));
+    }
+
+    bar_spans.push(Span::styled(progress_text, Style::default().fg(progress_color).bold()));
 
     let bar_line = Paragraph::new(Line::from(bar_spans));
     frame.render_widget(bar_line, bar_area);
