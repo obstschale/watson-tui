@@ -4,6 +4,8 @@
 
 A terminal dashboard for [Watson](https://github.com/jazzband/Watson) – the CLI time tracking tool. Built with [Ratatui](https://ratatui.rs/).
 
+![Screenshot](assets/screenshot.png)
+
 ## Features
 
 - **Overview panel** — total frames, total hours, current day, week & month, goal progress bar
