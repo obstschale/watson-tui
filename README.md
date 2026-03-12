@@ -4,7 +4,7 @@ A terminal dashboard for [Watson](https://github.com/jazzband/Watson) – the CL
 
 ## Features
 
-- **Overview panel** — total frames, total hours, current week & month, goal progress bar
+- **Overview panel** — total frames, total hours, current day, week & month, goal progress bar
 - **Bar chart** — hours per day for the last 7 days
 - **Project table** — all projects sorted by tracked hours
 - **Timeframe selection** — switch between day, week, and month views

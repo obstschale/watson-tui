@@ -22,12 +22,76 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pane {
+    QuickStart,
+    Projects,
+    Frames,
+}
+
+impl Pane {
+    fn next(self) -> Self {
+        match self {
+            Pane::QuickStart => Pane::Projects,
+            Pane::Projects => Pane::Frames,
+            Pane::Frames => Pane::QuickStart,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Pane::QuickStart => Pane::Frames,
+            Pane::Projects => Pane::QuickStart,
+            Pane::Frames => Pane::Projects,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EditField {
+    Project,
+    Tags,
+    Start,
+    Stop,
+}
+
+impl EditField {
+    fn next(self) -> Self {
+        match self {
+            EditField::Project => EditField::Tags,
+            EditField::Tags => EditField::Start,
+            EditField::Start => EditField::Stop,
+            EditField::Stop => EditField::Project,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            EditField::Project => EditField::Stop,
+            EditField::Tags => EditField::Project,
+            EditField::Start => EditField::Tags,
+            EditField::Stop => EditField::Start,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EditDialog {
+    frame_index: usize, // index into the raw watson frames JSON array
+    field: EditField,
+    project: String,
+    tags: String,
+    start: String,
+    stop: String,
+}
+
 #[derive(Debug, Clone)]
 struct Frame {
     start: DateTime<Local>,
     stop: DateTime<Local>,
     project: String,
     tags: Vec<String>,
+    raw_index: usize, // index in the watson frames JSON array
 }
 
 impl Frame {
@@ -82,7 +146,8 @@ fn load_frames() -> Vec<Frame> {
     let raw: Vec<serde_json::Value> = serde_json::from_str(&data).unwrap_or_default();
 
     raw.iter()
-        .filter_map(|entry| {
+        .enumerate()
+        .filter_map(|(raw_index, entry)| {
             let arr = entry.as_array()?;
             let start_ts = arr.first()?.as_i64()?;
             let stop_ts = arr.get(1)?.as_i64()?;
@@ -99,6 +164,7 @@ fn load_frames() -> Vec<Frame> {
                 stop: Local.timestamp_opt(stop_ts, 0).single()?,
                 project,
                 tags,
+                raw_index,
             })
         })
         .collect()
@@ -191,6 +257,11 @@ struct App {
     goal_config: GoalConfig,
     status_message: Option<(String, Instant)>,
     click_regions: ClickableRegions,
+    frames_scroll_offset: usize,
+    focused_pane: Pane,
+    project_selected: usize,
+    frame_selected: usize,
+    edit_dialog: Option<EditDialog>,
 }
 
 impl App {
@@ -206,6 +277,11 @@ impl App {
             goal_config,
             status_message: None,
             click_regions: ClickableRegions::default(),
+            frames_scroll_offset: 0,
+            focused_pane: Pane::QuickStart,
+            project_selected: 0,
+            frame_selected: 0,
+            edit_dialog: None,
         }
     }
 
@@ -246,6 +322,137 @@ impl App {
         } else {
             self.status_message = Some(("No timer running".to_string(), Instant::now()));
         }
+    }
+
+    fn sorted_frames_desc(&self) -> Vec<&Frame> {
+        let mut sorted: Vec<&Frame> = self.frames.iter().collect();
+        sorted.sort_by(|a, b| b.start.cmp(&a.start));
+        sorted
+    }
+
+    fn pane_up(&mut self) {
+        match self.focused_pane {
+            Pane::QuickStart => self.preset_up(),
+            Pane::Projects => {
+                if self.project_selected > 0 {
+                    self.project_selected -= 1;
+                }
+            }
+            Pane::Frames => {
+                if self.frame_selected > 0 {
+                    self.frame_selected -= 1;
+                }
+            }
+        }
+    }
+
+    fn pane_down(&mut self) {
+        match self.focused_pane {
+            Pane::QuickStart => self.preset_down(),
+            Pane::Projects => {
+                let count = self.hours_by_project().len();
+                if count > 0 && self.project_selected < count - 1 {
+                    self.project_selected += 1;
+                }
+            }
+            Pane::Frames => {
+                let count = self.frames.len();
+                if count > 0 && self.frame_selected < count - 1 {
+                    self.frame_selected += 1;
+                }
+            }
+        }
+    }
+
+    fn pane_enter(&mut self) {
+        match self.focused_pane {
+            Pane::QuickStart => self.start_selected_preset(),
+            Pane::Projects => {}
+            Pane::Frames => self.open_edit_dialog(),
+        }
+    }
+
+    fn open_edit_dialog(&mut self) {
+        let sorted = self.sorted_frames_desc();
+        if let Some(selected_frame) = sorted.get(self.frame_selected) {
+            self.edit_dialog = Some(EditDialog {
+                frame_index: selected_frame.raw_index,
+                field: EditField::Project,
+                project: selected_frame.project.clone(),
+                tags: selected_frame.tags.join(" "),
+                start: selected_frame.start.format("%Y-%m-%d %H:%M").to_string(),
+                stop: selected_frame.stop.format("%Y-%m-%d %H:%M").to_string(),
+            });
+        }
+    }
+
+    fn save_edit_dialog(&mut self) {
+        let dialog = match self.edit_dialog.take() {
+            Some(dialog) => dialog,
+            None => return,
+        };
+
+        let start = match chrono::NaiveDateTime::parse_from_str(&dialog.start, "%Y-%m-%d %H:%M") {
+            Ok(naive) => match Local.from_local_datetime(&naive).single() {
+                Some(local_dt) => local_dt,
+                None => {
+                    self.status_message = Some(("Invalid start time".to_string(), Instant::now()));
+                    return;
+                }
+            },
+            Err(_) => {
+                self.status_message = Some(("Invalid start format (use YYYY-MM-DD HH:MM)".to_string(), Instant::now()));
+                return;
+            }
+        };
+
+        let stop = match chrono::NaiveDateTime::parse_from_str(&dialog.stop, "%Y-%m-%d %H:%M") {
+            Ok(naive) => match Local.from_local_datetime(&naive).single() {
+                Some(local_dt) => local_dt,
+                None => {
+                    self.status_message = Some(("Invalid stop time".to_string(), Instant::now()));
+                    return;
+                }
+            },
+            Err(_) => {
+                self.status_message = Some(("Invalid stop format (use YYYY-MM-DD HH:MM)".to_string(), Instant::now()));
+                return;
+            }
+        };
+
+        let path = watson_frames_path();
+        let data = fs::read_to_string(&path).unwrap_or_else(|_| "[]".to_string());
+        let mut raw: Vec<serde_json::Value> = serde_json::from_str(&data).unwrap_or_default();
+
+        if let Some(entry) = raw.get_mut(dialog.frame_index) {
+            if let Some(arr) = entry.as_array_mut() {
+                let start_ts = start.timestamp();
+                let stop_ts = stop.timestamp();
+                let now_ts = Local::now().timestamp();
+                let tags: Vec<serde_json::Value> = dialog
+                    .tags
+                    .split_whitespace()
+                    .map(|tag| serde_json::Value::String(tag.trim_start_matches('+').to_string()))
+                    .collect();
+
+                if arr.len() >= 6 {
+                    arr[0] = serde_json::json!(start_ts);
+                    arr[1] = serde_json::json!(stop_ts);
+                    arr[2] = serde_json::json!(dialog.project);
+                    arr[4] = serde_json::Value::Array(tags);
+                    arr[5] = serde_json::json!(now_ts);
+                }
+
+                if let Ok(json_str) = serde_json::to_string(&raw) {
+                    let _ = fs::write(&path, json_str);
+                    self.status_message = Some(("Frame updated".to_string(), Instant::now()));
+                    self.reload();
+                    return;
+                }
+            }
+        }
+
+        self.status_message = Some(("Failed to update frame".to_string(), Instant::now()));
     }
 
     fn active_status(&self) -> Option<&str> {
@@ -426,7 +633,47 @@ fn main() -> io::Result<()> {
         if event::poll(Duration::from_millis(250))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if app.show_help {
+                    if app.edit_dialog.is_some() {
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.edit_dialog = None;
+                            }
+                            KeyCode::Enter => {
+                                app.save_edit_dialog();
+                            }
+                            KeyCode::Tab => {
+                                if let Some(ref mut dialog) = app.edit_dialog {
+                                    dialog.field = dialog.field.next();
+                                }
+                            }
+                            KeyCode::BackTab => {
+                                if let Some(ref mut dialog) = app.edit_dialog {
+                                    dialog.field = dialog.field.prev();
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                if let Some(ref mut dialog) = app.edit_dialog {
+                                    match dialog.field {
+                                        EditField::Project => { dialog.project.pop(); }
+                                        EditField::Tags => { dialog.tags.pop(); }
+                                        EditField::Start => { dialog.start.pop(); }
+                                        EditField::Stop => { dialog.stop.pop(); }
+                                    }
+                                }
+                            }
+                            KeyCode::Char(character) => {
+                                if let Some(ref mut dialog) = app.edit_dialog {
+                                    match dialog.field {
+                                        EditField::Project => dialog.project.push(character),
+                                        EditField::Tags => dialog.tags.push(character),
+                                        EditField::Start => dialog.start.push(character),
+                                        EditField::Stop => dialog.stop.push(character),
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if app.show_help {
                         match key.code {
                             KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
                                 app.show_help = false;
@@ -437,6 +684,12 @@ fn main() -> io::Result<()> {
                         match key.code {
                             KeyCode::Char('q') | KeyCode::Esc => break,
                             KeyCode::Char('?') => app.show_help = true,
+                            KeyCode::Tab => {
+                                app.focused_pane = app.focused_pane.next();
+                            }
+                            KeyCode::BackTab => {
+                                app.focused_pane = app.focused_pane.prev();
+                            }
                             KeyCode::Char('d') | KeyCode::Char('1') => {
                                 app.timeframe = TimeFrame::Day;
                                 app.timeframe_offset = 0;
@@ -458,9 +711,9 @@ fn main() -> io::Result<()> {
                             KeyCode::Char('t') => {
                                 app.timeframe_offset = 0;
                             }
-                            KeyCode::Up | KeyCode::Char('k') => app.preset_up(),
-                            KeyCode::Down | KeyCode::Char('j') => app.preset_down(),
-                            KeyCode::Enter => app.start_selected_preset(),
+                            KeyCode::Up | KeyCode::Char('k') => app.pane_up(),
+                            KeyCode::Down | KeyCode::Char('j') => app.pane_down(),
+                            KeyCode::Enter => app.pane_enter(),
                             KeyCode::Char('s') => app.stop_timer(),
                             _ => {}
                         }
@@ -504,8 +757,8 @@ fn main() -> io::Result<()> {
                                     }
                                 }
                             }
-                            MouseEventKind::ScrollUp => app.preset_up(),
-                            MouseEventKind::ScrollDown => app.preset_down(),
+                            MouseEventKind::ScrollUp => app.pane_up(),
+                            MouseEventKind::ScrollDown => app.pane_down(),
                             _ => {}
                         }
                     }
@@ -637,14 +890,20 @@ fn ui(frame: &mut ratatui::Frame, app: &mut App) {
         render_daily_chart(frame, left_layout[1], app);
     }
 
-    // Right panel: projects + presets
+    // Right panel: quick start (compact) + projects + frames
+    let preset_height = (app.presets.len() as u16 + 2).max(3); // rows + border
     let right_layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([
+            Constraint::Length(preset_height),
+            Constraint::Percentage(40),
+            Constraint::Percentage(60),
+        ])
         .split(main_layout[1]);
 
-    render_project_list(frame, right_layout[0], app);
-    render_presets(frame, right_layout[1], app);
+    render_presets(frame, right_layout[0], app);
+    render_project_list(frame, right_layout[1], app);
+    render_frames_list(frame, right_layout[2], app);
 
     // Footer
     let footer_widget = if let Some(status) = app.active_status() {
@@ -662,11 +921,16 @@ fn ui(frame: &mut ratatui::Frame, app: &mut App) {
     if app.show_help {
         render_help(frame, area);
     }
+
+    // Edit dialog overlay
+    if let Some(ref dialog) = app.edit_dialog {
+        render_edit_dialog(frame, area, dialog);
+    }
 }
 
 fn render_help(frame: &mut ratatui::Frame, area: Rect) {
-    let help_width = 52_u16;
-    let help_height = 22_u16;
+    let help_width = 54_u16;
+    let help_height = 26_u16;
     let popup_x = area.x + area.width.saturating_sub(help_width) / 2;
     let popup_y = area.y + area.height.saturating_sub(help_height) / 2;
     let popup_area = Rect::new(popup_x, popup_y, help_width.min(area.width), help_height.min(area.height));
@@ -689,10 +953,12 @@ fn render_help(frame: &mut ratatui::Frame, area: Rect) {
         Line::from(vec![Span::styled("    w  2  ", key_style), Span::styled("Week view", desc_style)]),
         Line::from(vec![Span::styled("    m  3  ", key_style), Span::styled("Month view", desc_style)]),
         Line::from(""),
-        Line::from(Span::styled("  Timer", section_style)),
-        Line::from(vec![Span::styled("    ↑  k  ", key_style), Span::styled("Select previous preset", desc_style)]),
-        Line::from(vec![Span::styled("    ↓  j  ", key_style), Span::styled("Select next preset", desc_style)]),
-        Line::from(vec![Span::styled("    Enter ", key_style), Span::styled("Start selected preset", desc_style)]),
+        Line::from(Span::styled("  Panes", section_style)),
+        Line::from(vec![Span::styled("    Tab   ", key_style), Span::styled("Next pane", desc_style)]),
+        Line::from(vec![Span::styled("    S-Tab ", key_style), Span::styled("Previous pane", desc_style)]),
+        Line::from(vec![Span::styled("    ↑  k  ", key_style), Span::styled("Select previous item", desc_style)]),
+        Line::from(vec![Span::styled("    ↓  j  ", key_style), Span::styled("Select next item", desc_style)]),
+        Line::from(vec![Span::styled("    Enter ", key_style), Span::styled("Start preset / Edit frame", desc_style)]),
         Line::from(vec![Span::styled("    s     ", key_style), Span::styled("Stop current timer", desc_style)]),
         Line::from(""),
         Line::from(Span::styled("  General", section_style)),
@@ -1285,16 +1551,33 @@ fn render_calendar(frame: &mut ratatui::Frame, area: Rect, app: &App) {
 
 fn render_project_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let projects = app.hours_by_project();
+    let focused = app.focused_pane == Pane::Projects;
 
     let rows: Vec<Row> = projects
         .iter()
-        .map(|(name, hours)| {
+        .enumerate()
+        .map(|(index, (name, hours))| {
+            let style = if focused && index == app.project_selected {
+                Style::default().fg(Color::Black).bg(Color::Green).bold()
+            } else {
+                Style::default()
+            };
             Row::new(vec![
-                Cell::from(name.clone()).style(Style::default().fg(Color::White)),
-                Cell::from(format!("{:.1}h", hours)).style(Style::default().fg(Color::Cyan)),
+                Cell::from(name.clone()).style(if focused && index == app.project_selected {
+                    style
+                } else {
+                    Style::default().fg(Color::White)
+                }),
+                Cell::from(format!("{:.1}h", hours)).style(if focused && index == app.project_selected {
+                    style
+                } else {
+                    Style::default().fg(Color::Cyan)
+                }),
             ])
         })
         .collect();
+
+    let border_color = if focused { Color::Green } else { Color::DarkGray };
 
     let table = Table::new(rows, [Constraint::Min(20), Constraint::Length(10)])
         .header(
@@ -1306,7 +1589,7 @@ fn render_project_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             Block::default()
                 .title(" Projects ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Green)),
+                .border_style(Style::default().fg(border_color)),
         );
 
     frame.render_widget(table, area);
@@ -1320,27 +1603,214 @@ fn render_presets(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     app.click_regions.preset_border_top = inner_area.y;
     app.click_regions.preset_row_height = 1;
 
+    let focused = app.focused_pane == Pane::QuickStart;
+
     let rows: Vec<Row> = app
         .presets
         .iter()
         .enumerate()
         .map(|(i, preset)| {
-            let style = if i == app.preset_selected {
+            let is_selected = focused && i == app.preset_selected;
+            let style = if is_selected {
                 Style::default().fg(Color::Black).bg(Color::Cyan).bold()
             } else {
                 Style::default().fg(Color::White)
             };
-            let marker = if i == app.preset_selected { "▶ " } else { "  " };
+            let marker = if is_selected { "▶ " } else { "  " };
             Row::new(vec![Cell::from(format!("{}{}", marker, preset.display()))]).style(style)
         })
         .collect();
+
+    let border_color = if app.focused_pane == Pane::QuickStart {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
 
     let table = Table::new(rows, [Constraint::Min(1)]).block(
         Block::default()
             .title(" Quick Start ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow)),
+            .border_style(Style::default().fg(border_color)),
     );
 
     frame.render_widget(table, area);
+}
+
+fn render_frames_list(frame: &mut ratatui::Frame, area: Rect, app: &App) {
+    let focused = app.focused_pane == Pane::Frames;
+    let border_color = if focused { Color::Blue } else { Color::DarkGray };
+
+    let block = Block::default()
+        .title(" Frames ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 {
+        return;
+    }
+
+    let current_timer = load_current_timer();
+    let visible_rows = inner.height as usize;
+
+    // Build entries: current timer first (if running), then completed frames newest-first
+    let mut lines: Vec<Line> = Vec::new();
+
+    if let Some(ref timer) = current_timer {
+        let elapsed = Local::now() - timer.start;
+        let hours = elapsed.num_hours();
+        let minutes = elapsed.num_minutes() % 60;
+        let tags_str = if timer.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" +{}", timer.tags.join(" +"))
+        };
+        lines.push(Line::from(vec![
+            Span::styled("● ", Style::default().fg(Color::Green)),
+            Span::styled(
+                format!("{} ", timer.start.format("%d.%m")),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                timer.start.format("%H:%M").to_string(),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(" – now  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(&timer.project, Style::default().fg(Color::White).bold()),
+            Span::styled(tags_str, Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("  {:02}:{:02}", hours, minutes),
+                Style::default().fg(Color::Green).bold(),
+            ),
+        ]));
+    }
+
+    // Completed frames, newest first
+    let sorted_frames = app.sorted_frames_desc();
+
+    let skip = app.frames_scroll_offset;
+    for (display_index, completed_frame) in sorted_frames.iter().skip(skip).enumerate() {
+        if lines.len() >= visible_rows {
+            break;
+        }
+        let duration = completed_frame.duration_hours();
+        let duration_h = duration as u32;
+        let duration_m = ((duration - duration_h as f64) * 60.0).round() as u32;
+        let tags_str = if completed_frame.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" +{}", completed_frame.tags.join(" +"))
+        };
+
+        let frame_date = completed_frame.start.date_naive();
+        let date_prefix = format!("{} ", frame_date.format("%d.%m"));
+
+        let is_selected = focused && display_index == app.frame_selected;
+
+        if is_selected {
+            let selected_style = Style::default().fg(Color::Black).bg(Color::Blue).bold();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "▶ {}{}–{} {}{}  {:02}:{:02}",
+                        date_prefix,
+                        completed_frame.start.format("%H:%M"),
+                        completed_frame.stop.format("%H:%M"),
+                        completed_frame.project,
+                        tags_str,
+                        duration_h,
+                        duration_m,
+                    ),
+                    selected_style,
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled(
+                    format!(
+                        "{}{}–{}",
+                        date_prefix,
+                        completed_frame.start.format("%H:%M"),
+                        completed_frame.stop.format("%H:%M"),
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!(" {}", completed_frame.project),
+                    Style::default().fg(Color::White),
+                ),
+                Span::styled(tags_str, Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("  {:02}:{:02}", duration_h, duration_m),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ]));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines);
+    frame.render_widget(paragraph, inner);
+}
+
+fn render_edit_dialog(frame: &mut ratatui::Frame, area: Rect, dialog: &EditDialog) {
+    let dialog_width = 50_u16;
+    let dialog_height = 12_u16;
+    let popup_x = area.x + area.width.saturating_sub(dialog_width) / 2;
+    let popup_y = area.y + area.height.saturating_sub(dialog_height) / 2;
+    let popup_area = Rect::new(
+        popup_x,
+        popup_y,
+        dialog_width.min(area.width),
+        dialog_height.min(area.height),
+    );
+
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .title(" Edit Frame ")
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+
+    let label_style = Style::default().fg(Color::Gray);
+    let value_style = Style::default().fg(Color::White);
+    let active_style = Style::default().fg(Color::Yellow).bold();
+
+    let field_line = |label: &str, value: &str, field: EditField| -> Line {
+        let is_active = dialog.field == field;
+        let display_value = if is_active {
+            format!("{}▏", value)
+        } else {
+            value.to_string()
+        };
+        Line::from(vec![
+            Span::styled(format!("  {:<10}", label), label_style),
+            Span::styled(
+                display_value,
+                if is_active { active_style } else { value_style },
+            ),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        field_line("Project:", &dialog.project, EditField::Project),
+        Line::from(""),
+        field_line("Tags:", &dialog.tags, EditField::Tags),
+        Line::from(""),
+        field_line("Start:", &dialog.start, EditField::Start),
+        Line::from(""),
+        field_line("Stop:", &dialog.stop, EditField::Stop),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Tab: next field  Enter: save  Esc: cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+
+    let paragraph = Paragraph::new(lines).block(block);
+    frame.render_widget(paragraph, popup_area);
 }
